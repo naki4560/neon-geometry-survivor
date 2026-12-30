@@ -45,7 +45,7 @@ export class Autopilot {
         }
         for (const g of gems.list) {
           const d = Math.hypot(g.x - px, g.z - pz);
-          if (d < 14) score += (g.kind === 'xp' ? 1.3 : 6) / (1 + d);
+          if (d < 14) score += (g.kind === 'xp' ? 1.3 : g.kind === 'cache' ? 14 : 6) / (1 + d);
         }
       }
       if (score > bestScore) {

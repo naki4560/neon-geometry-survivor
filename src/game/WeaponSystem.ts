@@ -13,6 +13,9 @@ const HIT_MEMORY = 10;
 const BEAM_LENGTH = 27;
 const AIM_RANGE = 17;
 const DIR_BINS = 32;
+const MAX_NODES = 12;
+/** スペクトラムノヴァの 6 色 */
+const SPECTRUM: readonly RGB[] = [0xff3050, 0xff9a20, 0xf0f030, 0x30ff80, 0x30b0ff, 0xc050ff].map((c) => hex(c, 1.5));
 
 export interface WeaponSlot {
   id: WeaponId;
@@ -70,7 +73,29 @@ interface Missile {
   puff: number;
 }
 
+/** テンペスト: 落雷地点に残る雷球 */
+interface Node {
+  x: number;
+  z: number;
+  life: number;
+  max: number;
+  tick: number;
+  damage: number;
+}
+
+/** グラビティ: 敵を吸い寄せたあと爆縮する穴 */
+interface Well {
+  x: number;
+  z: number;
+  life: number;
+  max: number;
+  tick: number;
+  radius: number;
+  damage: number;
+}
+
 interface Wave {
+  source: DamageSource;
   x: number;
   z: number;
   r: number;
@@ -93,6 +118,9 @@ export class WeaponSystem {
   private readonly missiles: Missile[] = [];
   private readonly freeMissiles: Missile[] = [];
   private readonly waves: Wave[] = [];
+  private readonly nodes: Node[] = [];
+  private readonly wells: Well[] = [];
+  private readonly holeBatch: NeonBatch;
   private readonly bulletBatch: NeonBatch;
   private readonly missileBatch: NeonBatch;
   private readonly bladeBatch: NeonBatch;
@@ -120,7 +148,8 @@ export class WeaponSystem {
     this.bulletBatch = new NeonBatch(new THREE.OctahedronGeometry(1, 0), mat, MAX_BULLETS);
     this.missileBatch = new NeonBatch(new THREE.ConeGeometry(0.6, 2, 5).rotateX(Math.PI / 2), mat, MAX_MISSILES);
     this.bladeBatch = new NeonBatch(new THREE.OctahedronGeometry(1, 0), neonMaterial({ fill: 1.5, edgeWidth: 2 }), 32);
-    ctx.engine.scene.add(this.bulletBatch, this.missileBatch, this.bladeBatch);
+    this.holeBatch = new NeonBatch(new THREE.IcosahedronGeometry(1, 3), neonMaterial({ fill: 0, edgeWidth: 0.01 }), 4);
+    ctx.engine.scene.add(this.bulletBatch, this.missileBatch, this.bladeBatch, this.holeBatch);
   }
 
   reset(): void {
@@ -131,6 +160,8 @@ export class WeaponSystem {
     this.freeMissiles.push(...this.missiles);
     this.missiles.length = 0;
     this.waves.length = 0;
+    this.nodes.length = 0;
+    this.wells.length = 0;
     this.clock = 0;
   }
 
@@ -155,7 +186,13 @@ export class WeaponSystem {
     if (!s || !evo || s.evolution) return;
     s.evolution = evo;
     s.cd = 0.3;
+    s.active = 0;
     this.stat(evo.id);
+    const { state, save } = this.ctx;
+    if (state.recording) {
+      state.run.evolutions++;
+      save.evolved.add(evo.id);
+    }
   }
 
   canEvolve(id: WeaponId): boolean {
@@ -187,22 +224,25 @@ export class WeaponSystem {
           this.updateOrbital(dt, s, st, source, haste);
           break;
         case 'lightning':
-          this.castLightning(s, st);
+          this.castLightning(s, st, source);
           break;
         case 'shockwave':
-          this.castWave(s, st);
+          if (s.evolution) this.castWell(s, st);
+          else this.castWave(s, st);
           break;
         case 'missile':
           this.launchMissiles(s, st, source);
           break;
         case 'laser':
-          this.updateLaser(dt, s, st);
+          this.updateLaser(dt, s, st, source);
           break;
       }
     }
     this.updateBullets(dt);
     this.updateMissiles(dt);
     this.updateWaves(dt);
+    this.updateNodes(dt);
+    this.updateWells(dt);
   }
 
   // ───────────────────────── 1. パルスボルト ─────────────────────────
@@ -355,10 +395,10 @@ export class WeaponSystem {
 
   // ───────────────────────── 3. チェーンライトニング ─────────────────────────
 
-  private castLightning(s: WeaponSlot, st: WeaponStats): void {
+  private castLightning(s: WeaponSlot, st: WeaponStats, source: DamageSource): void {
     if (s.cd > 0) return;
-    const { player, enemies, particles, audio } = this.ctx;
-    const color = WEAPONS.lightning.glow;
+    const { player, enemies, particles, audio, engine } = this.ctx;
+    const color = s.evolution?.glow ?? WEAPONS.lightning.glow;
     s.cd = st.interval;
     let any = false;
     for (let i = 0; i < st.count; i++) {
@@ -369,11 +409,17 @@ export class WeaponSystem {
       particles.bolt(cur.x + 2.5, 17, cur.z - 4, cur.x, cur.radius, cur.z, color, 0.24);
       particles.flash(cur.x, 0.2, cur.z, 6, 0.24, color, 0.9);
       particles.ring(cur.x, cur.z, 0.3, 2.4, 0.3, color, 0.5);
+      particles.star(cur.x, 0.9, cur.z, 5, 0.24, color, 0.8);
+      engine.ripple(cur.x, cur.z, 0.35, 12);
+      if (s.evolution) {
+        if (this.nodes.length >= MAX_NODES) this.nodes.shift();
+        this.nodes.push({ x: cur.x, z: cur.z, life: st.duration, max: st.duration, tick: 0.2, damage: st.speed });
+      }
       for (let c = 0; c <= st.pierce && cur; c++) {
         const { x, z } = cur;
         cur.zapId = id;
         // 連鎖するごとに 10% 減衰
-        enemies.damage(cur, st.damage * Math.pow(0.9, c), 'lightning');
+        enemies.damage(cur, st.damage * Math.pow(0.9, c), source);
         const n = enemies.collect(x, z, st.radius);
         let next: Enemy | null = null;
         let bd = Infinity;
@@ -397,6 +443,39 @@ export class WeaponSystem {
     else s.cd = 0.1;
   }
 
+  /** 雷球どうしを結ぶ放電線と、周囲への放電 */
+  private updateNodes(dt: number): void {
+    const { enemies, particles, audio } = this.ctx;
+    const color = EVOLUTIONS.tempest.glow;
+    for (let i = this.nodes.length - 1; i >= 0; i--) {
+      const n = this.nodes[i]!;
+      n.life -= dt;
+      if (n.life <= 0) {
+        this.nodes.splice(i, 1);
+        continue;
+      }
+      n.tick -= dt * this.ctx.player.hasteMul;
+      if (n.tick > 0) continue;
+      n.tick = 0.42;
+      const hits = Math.min(4, enemies.collect(n.x, n.z, 3.6));
+      for (let k = 0; k < hits; k++) {
+        const e = enemies.found[k]!;
+        particles.bolt(n.x, 1.3, n.z, e.x, e.radius, e.z, color, 0.14);
+        enemies.damage(e, n.damage, 'tempest');
+      }
+      const next = this.nodes[i - 1];
+      if (next && Math.hypot(next.x - n.x, next.z - n.z) < 11) {
+        particles.bolt(n.x, 1.3, n.z, next.x, 1.3, next.z, color, 0.2);
+        // 線分の上を 3 点で近似して当てる
+        for (const t of [0.25, 0.5, 0.75]) {
+          const c = enemies.collect(n.x + (next.x - n.x) * t, n.z + (next.z - n.z) * t, 1.1);
+          for (let k = 0; k < c; k++) enemies.damage(enemies.found[k]!, n.damage * 0.8, 'tempest');
+        }
+      }
+      if (hits > 0) audio.zap();
+    }
+  }
+
   // ───────────────────────── 4. ショックウェーブ ─────────────────────────
 
   private castWave(s: WeaponSlot, st: WeaponStats): void {
@@ -405,20 +484,75 @@ export class WeaponSystem {
     s.cd = st.interval;
     for (let i = 0; i < st.count; i++) {
       this.waves.push({
-        x: player.x, z: player.z, r: 0.5, max: st.radius, speed: st.speed,
+        source: 'shockwave', x: player.x, z: player.z, r: 0.5, max: st.radius, speed: st.speed,
         damage: st.damage, id: this.serial++, delay: i * 0.3,
       });
     }
     engine.floorPulse(0.22);
+    engine.ripple(player.x, player.z, 0.9, st.speed);
     audio.wave();
   }
 
+  private castWell(s: WeaponSlot, st: WeaponStats): void {
+    if (s.cd > 0) return;
+    const { player, enemies, audio, particles } = this.ctx;
+    const a = this.densestAngle();
+    if (a === null) {
+      s.cd = 0.15;
+      return;
+    }
+    s.cd = st.interval;
+    const t = enemies.nearest(player.x + Math.cos(a) * 7, player.z + Math.sin(a) * 7, 6);
+    const x = t?.x ?? player.x + Math.cos(a) * 6.5;
+    const z = t?.z ?? player.z + Math.sin(a) * 6.5;
+    this.wells.push({ x, z, life: st.duration, max: st.duration, tick: 0.1, radius: st.radius, damage: st.damage });
+    particles.ring(x, z, st.radius, 0.5, st.duration * 0.7, EVOLUTIONS.gravity.glow, 1);
+    audio.implode(false);
+  }
+
+  private updateWells(dt: number): void {
+    const { enemies, particles, engine, audio } = this.ctx;
+    const color = EVOLUTIONS.gravity.glow;
+    for (let i = this.wells.length - 1; i >= 0; i--) {
+      const w = this.wells[i]!;
+      w.life -= dt;
+      w.tick -= dt;
+      const bite = w.tick <= 0;
+      if (bite) w.tick += 0.2;
+      const n = enemies.collect(w.x, w.z, w.radius);
+      for (let k = 0; k < n; k++) {
+        const e = enemies.found[k]!;
+        const dx = w.x - e.x;
+        const dz = w.z - e.z;
+        const d = Math.hypot(dx, dz) || 1;
+        // 中心に近づいたら弱め、行き過ぎて振動するのを防ぐ
+        const pull = 74 * Math.min(1, d / 1.6) * (1 - e.resist * 0.75) * dt;
+        e.kx += (dx / d) * pull;
+        e.kz += (dz / d) * pull;
+        if (bite) enemies.damage(e, w.damage * 0.12, 'gravity');
+      }
+      if (w.life > 0) continue;
+      this.wells.splice(i, 1);
+      this.waves.push({
+        source: 'gravity', x: w.x, z: w.z, r: 0.3, max: w.radius * 1.15, speed: 26, damage: w.damage, id: this.serial++, delay: 0,
+      });
+      particles.flash(w.x, 0.8, w.z, w.radius * 2.4, 0.35, color, 0.9);
+      particles.star(w.x, 1.4, w.z, w.radius * 3, 0.4, color, 0.9);
+      particles.burst(w.x, 1, w.z, color, 34, 17, 0.18);
+      engine.ripple(w.x, w.z, 2.2, 24);
+      engine.shockAt(w.x, w.z, 0.022);
+      engine.addShake(0.3);
+      audio.implode(true);
+    }
+  }
+
   private updateWaves(dt: number): void {
-    const { player, enemies } = this.ctx;
+    const { player, enemies, engine } = this.ctx;
     for (let i = this.waves.length - 1; i >= 0; i--) {
       const w = this.waves[i]!;
       if (w.delay > 0) {
         w.delay -= dt;
+        if (w.delay <= 0) engine.ripple(player.x, player.z, 0.7, w.speed);
         w.x = player.x;
         w.z = player.z;
         continue;
@@ -434,7 +568,7 @@ export class WeaponSystem {
         const dz = e.z - w.z;
         const d = Math.hypot(dx, dz) || 1;
         const kb = 11 + w.max;
-        enemies.damage(e, w.damage, 'shockwave', (dx / d) * kb, (dz / d) * kb);
+        enemies.damage(e, w.damage, w.source, (dx / d) * kb, (dz / d) * kb);
       }
       if (w.r >= w.max) this.waves.splice(i, 1);
     }
@@ -538,6 +672,7 @@ export class WeaponSystem {
     particles.ring(x, z, 0.4, radius, 0.32, c, 0.8);
     particles.flash(x, 0.6, z, radius * 2.4, 0.22, c, 0.55);
     particles.burst(x, 0.6, z, c, child ? 4 : 9, 9, 0.15);
+    if (!child) engine.ripple(x, z, 0.5, 13);
     engine.addShake(child ? 0.02 : 0.07);
     audio.explode(child ? 0.6 : 1);
     const o = Math.random() * Math.PI * 2;
@@ -564,7 +699,7 @@ export class WeaponSystem {
 
   // ───────────────────────── 6. プリズムレーザー ─────────────────────────
 
-  private updateLaser(dt: number, s: WeaponSlot, st: WeaponStats): void {
+  private updateLaser(dt: number, s: WeaponSlot, st: WeaponStats, source: DamageSource): void {
     const { player, enemies, audio, engine } = this.ctx;
     if (s.active <= 0) {
       if (s.cd > 0) return;
@@ -585,26 +720,29 @@ export class WeaponSystem {
       return;
     }
     // 照射中もゆっくり密集方向へ首を振る
-    const want = this.densestAngle();
-    if (want !== null) {
+    const want = s.evolution ? null : this.densestAngle();
+    if (s.evolution) {
+      s.angle += st.speed * dt;
+    } else if (want !== null) {
       const d = Math.atan2(Math.sin(want - s.angle), Math.cos(want - s.angle));
       s.angle += Math.max(-0.9 * dt, Math.min(0.9 * dt, d));
     }
     s.tick -= dt;
     while (s.tick <= 0) {
       s.tick += 0.1;
-      const cx = Math.cos(s.angle);
-      const cz = Math.sin(s.angle);
+      const gap = (Math.PI * 2) / st.count;
       for (const e of enemies.active) {
         if (!e.alive) continue;
         const dx = e.x - player.x;
         const dz = e.z - player.z;
-        const along = dx * cx + dz * cz;
-        const reach = st.count > 1 ? Math.abs(along) : along;
-        if (reach < 0 || reach > BEAM_LENGTH) continue;
-        if (Math.abs(dx * cz - dz * cx) > st.radius / 2 + e.radius) continue;
-        const dir = Math.sign(along);
-        enemies.damage(e, st.damage, 'laser', cx * dir * 2.2, cz * dir * 2.2);
+        const d = Math.hypot(dx, dz);
+        if (d > BEAM_LENGTH + e.radius) continue;
+        // 等間隔に並ぶビームのうち、最も近い 1 本との角度差だけを見れば足りる
+        const rel = Math.atan2(dz, dx) - s.angle;
+        const off = rel - Math.round(rel / gap) * gap;
+        if (Math.cos(off) < 0 || d * Math.abs(Math.sin(off)) > st.radius / 2 + e.radius) continue;
+        const n = d || 1;
+        enemies.damage(e, st.damage, source, (dx / n) * 2.2, (dz / n) * 2.2);
       }
     }
   }
@@ -637,6 +775,7 @@ export class WeaponSystem {
   // ───────────────────────── 描画 ─────────────────────────
 
   render(quads: QuadBatch): void {
+    this.renderFields(quads);
     const { player } = this.ctx;
     const pulse = WEAPONS.pulse.glow;
     const hyper = EVOLUTIONS.hyperstream.glow;
@@ -680,14 +819,17 @@ export class WeaponSystem {
           quads.push(QuadMode.Ring, player.x, 0.1, player.z, 0, st.radius * 2 + 2.4, st.radius * 2 + 2.4, c, 0.3, 0.5);
         }
       } else if (s.id === 'laser' && s.active > 0) {
-        const c = WEAPONS.laser.glow;
+        const evolved = s.evolution !== null;
         const env = Math.min(1, s.active * 7, (st.duration - s.active) * 12);
         const w = st.radius * 1.75 * env;
+        let c = WEAPONS.laser.glow;
         for (let i = 0; i < st.count; i++) {
-          const a = s.angle + i * Math.PI;
+          const a = s.angle + (i / st.count) * Math.PI * 2;
+          if (evolved) c = SPECTRUM[i % SPECTRUM.length]!;
           const x = player.x + Math.cos(a) * (BEAM_LENGTH / 2 + 0.4);
           const z = player.z + Math.sin(a) * (BEAM_LENGTH / 2 + 0.4);
-          quads.push(QuadMode.Beam, x, 1.0, z, Math.PI / 2 - a, w, BEAM_LENGTH, c, env * 0.62);
+          quads.push(QuadMode.Beam, x, 1.0, z, Math.PI / 2 - a, w, BEAM_LENGTH, c, env * (evolved ? 0.5 : 0.62));
+          if (evolved) continue;
           // プリズムらしく両縁に色のずれを足す
           const ox = -Math.sin(a) * w * 0.22;
           const oz = Math.cos(a) * w * 0.22;
@@ -702,8 +844,38 @@ export class WeaponSystem {
     for (const w of this.waves) {
       if (w.delay > 0) continue;
       const k = w.r / w.max;
-      quads.push(QuadMode.Ring, w.x, 0.3, w.z, 0, w.r * 2, w.r * 2, WEAPONS.shockwave.glow, 1.1 * (1 - k * k * 0.8), 1.0);
+      quads.push(QuadMode.Ring, w.x, 0.3, w.z, 0, w.r * 2, w.r * 2, w.source === 'gravity' ? EVOLUTIONS.gravity.glow : WEAPONS.shockwave.glow, 1.1 * (1 - k * k * 0.8), 1.0);
     }
+  }
+
+  private renderFields(quads: QuadBatch): void {
+    const { engine } = this.ctx;
+    const t = this.clock;
+    const storm = EVOLUTIONS.tempest.glow;
+    for (const n of this.nodes) {
+      const k = Math.min(1, n.life * 3, (n.max - n.life) * 6);
+      quads.glow(n.x, 1.2, n.z, 3.4 * k, storm, 0.5);
+      quads.push(QuadMode.Star, n.x, 1.3, n.z, t * 3 + n.x, 5 * k, 5 * k, storm, 0.55 + Math.random() * 0.3);
+      quads.push(QuadMode.Ring, n.x, 0.12, n.z, 0, 7.2 * k, 7.2 * k, storm, 0.28, 0.35);
+    }
+    const c = EVOLUTIONS.gravity.glow;
+    this.holeBatch.begin();
+    for (const w of this.wells) {
+      const k = Math.min(1, w.life * 5, (w.max - w.life) * 5);
+      const r = (0.9 + (1 - w.life / w.max) * 0.7) * k;
+      this.q.setFromEuler(this.e.set(0, 0, 0));
+      this.holeBatch.push(w.x, 1.1, w.z, this.q, r, r, r, [0, 0, 0]);
+      // 降着円盤: 潰れながら回る複数のリング
+      for (let i = 0; i < 4; i++) {
+        const f = 1 - ((t * 0.9 + i / 4) % 1);
+        const d = (1.5 + f * w.radius * 1.5) * k;
+        quads.push(QuadMode.Ring, w.x, 0.35 + i * 0.05, w.z, 0, d * 1.35, d * 1.35, c, (1 - f) * 0.8 + 0.1, 0.45);
+      }
+      quads.push(QuadMode.Ring, w.x, 1.1, w.z, 0, r * 2.7, r * 2.7, [2.2, 1.5, 2.4], 1, 0.3);
+      quads.glow(w.x, 0.2, w.z, w.radius * 2, c, 0.35 * k);
+      engine.well(w.x, w.z, 3.4, 2.4 * k);
+    }
+    this.holeBatch.end();
   }
 
   private stat(source: DamageSource): DamageStat {

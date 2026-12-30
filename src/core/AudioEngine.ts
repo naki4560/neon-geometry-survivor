@@ -44,6 +44,10 @@ export class AudioEngine {
   private music!: GainNode;
   private musicFilter!: BiquadFilterNode;
   private echo!: GainNode;
+  /** キックに合わせて沈むパッド・リード用バス（サイドチェイン風） */
+  private pump!: GainNode;
+  private volume = { bgm: 0.8, sfx: 0.8 };
+  private drive = false;
   private noise!: AudioBuffer;
   private readonly gates = new Map<string, number>();
   private voices = 0;
@@ -82,14 +86,16 @@ export class AudioEngine {
     this.master.connect(comp).connect(ctx.destination);
 
     this.sfx = ctx.createGain();
-    this.sfx.gain.value = 0.75;
+    this.sfx.gain.value = this.volume.sfx * 0.95;
     this.sfx.connect(this.master);
     this.music = ctx.createGain();
-    this.music.gain.value = 0.52;
+    this.music.gain.value = this.volume.bgm * 0.65;
     this.musicFilter = ctx.createBiquadFilter();
     this.musicFilter.type = 'lowpass';
     this.musicFilter.frequency.value = 9000;
     this.music.connect(this.musicFilter).connect(this.master);
+    this.pump = ctx.createGain();
+    this.pump.connect(this.music);
 
     // 付点 8 分のフィードバックディレイで空間を作る
     this.echo = ctx.createGain();
@@ -121,6 +127,14 @@ export class AudioEngine {
     return this.muted;
   }
 
+  /** 0〜1 の音量設定 */
+  setVolume(bgm: number, sfx: number): void {
+    this.volume = { bgm, sfx };
+    if (!this.ctx) return;
+    this.music.gain.setTargetAtTime(bgm * 0.65, this.ctx.currentTime, 0.03);
+    this.sfx.gain.setTargetAtTime(sfx * 0.95, this.ctx.currentTime, 0.03);
+  }
+
   setMusic(mode: MusicMode): void {
     if (this.mode !== mode) this.step = 0;
     this.mode = mode;
@@ -134,6 +148,12 @@ export class AudioEngine {
   /** ポーズ・レベルアップ中は BGM をこもらせる */
   setMuffled(on: boolean): void {
     if (this.ctx) this.musicFilter.frequency.setTargetAtTime(on ? 520 : 9000, this.ctx.currentTime, 0.12);
+  }
+
+  /** プレイ開始時に演出用の状態を戻す */
+  resetRun(): void {
+    this.drive = false;
+    this.xpCombo = 0;
   }
 
   dispose(): void {
@@ -261,6 +281,94 @@ export class AudioEngine {
       this.tone({ type: 'triangle', from: midi(n), dur: 1.1, gain: 0.12, delay: 0.25 + i * 0.08 }));
   }
 
+  overdrive(): void {
+    this.drive = true;
+    if (!this.ready('overdrive', 0.5)) return;
+    this.tone({ type: 'sawtooth', from: 70, to: 880, dur: 0.5, gain: 0.16, lowpass: 3200, attack: 0.05 });
+    this.tone({ type: 'sine', from: 220, to: 30, dur: 0.9, gain: 0.45, delay: 0.28 });
+    this.burst({ dur: 0.8, gain: 0.2, freq: 900, to: 8000, type: 'bandpass', q: 0.7 });
+    [76, 81, 88].forEach((n, i) => this.tone({ type: 'square', from: midi(n), dur: 0.5, gain: 0.05, delay: 0.26 + i * 0.05, lowpass: 4000 }));
+  }
+
+  driveEnd(): void {
+    this.drive = false;
+    if (!this.ready('driveEnd', 0.5)) return;
+    this.tone({ type: 'sawtooth', from: 620, to: 90, dur: 0.5, gain: 0.1, lowpass: 1600 });
+  }
+
+  driveReady(): void {
+    if (!this.ready('driveReady', 0.5)) return;
+    [81, 88, 93].forEach((n, i) => this.tone({ type: 'triangle', from: midi(n), dur: 0.3, gain: 0.13, delay: i * 0.07 }));
+  }
+
+  combo(): void {
+    if (!this.ready('combo', 0.2)) return;
+    [84, 88, 91].forEach((n, i) => this.tone({ type: 'square', from: midi(n), dur: 0.14, gain: 0.045, delay: i * 0.045, lowpass: 4500 }));
+  }
+
+  achievement(): void {
+    if (!this.ready('achievement', 0.3, true)) return;
+    [72, 79, 84, 88].forEach((n, i) => this.tone({ type: 'triangle', from: midi(n), dur: 0.45, gain: 0.12, delay: i * 0.075 }));
+  }
+
+  /** キャッシュ開封。step が進むほど音程が上がる */
+  reveal(step: number): void {
+    if (!this.ready('reveal', 0.05, true)) return;
+    const n = 72 + PENTA[step % 5]! + Math.floor(step / 5) * 12;
+    this.tone({ type: 'triangle', from: midi(n), dur: 0.4, gain: 0.17 });
+    this.tone({ type: 'square', from: midi(n + 12), dur: 0.12, gain: 0.04, lowpass: 5000 });
+    this.burst({ dur: 0.12, gain: 0.1, freq: 5000, type: 'highpass', q: 0.6 });
+  }
+
+  core(): void {
+    if (!this.ready('core', 0.05)) return;
+    this.tone({ type: 'square', from: midi(88), dur: 0.06, gain: 0.05, lowpass: 5000 });
+    this.tone({ type: 'square', from: midi(95), dur: 0.2, gain: 0.05, delay: 0.055, lowpass: 5000 });
+  }
+
+  /** 重力の穴が開く／潰れる */
+  implode(end: boolean): void {
+    if (!this.ready(end ? 'implodeEnd' : 'implode', 0.2)) return;
+    if (end) {
+      this.tone({ type: 'sine', from: 230, to: 26, dur: 0.7, gain: 0.45 });
+      this.burst({ dur: 0.5, gain: 0.22, freq: 2600, to: 120, type: 'lowpass', q: 0.5 });
+    } else {
+      this.tone({ type: 'sine', from: 46, to: 190, dur: 1.3, gain: 0.22, attack: 0.5 });
+      this.burst({ dur: 1.2, gain: 0.05, freq: 300, to: 2400, type: 'bandpass', q: 2 });
+    }
+  }
+
+  phaseShift(): void {
+    if (!this.ready('phase', 0.5)) return;
+    this.tone({ type: 'sawtooth', from: 48, to: 180, dur: 0.9, gain: 0.24, lowpass: 900, attack: 0.1 });
+    this.tone({ type: 'square', from: 700, to: 95, dur: 0.6, gain: 0.12, lowpass: 1800, delay: 0.15 });
+    this.burst({ dur: 0.9, gain: 0.24, freq: 400, to: 5000, type: 'bandpass', q: 0.6 });
+  }
+
+  heartbeat(): void {
+    if (!this.ready('heart', 0.6)) return;
+    this.tone({ type: 'sine', from: 74, to: 40, dur: 0.16, gain: 0.42 });
+    this.tone({ type: 'sine', from: 66, to: 36, dur: 0.18, gain: 0.3, delay: 0.17 });
+  }
+
+  reboot(): void {
+    if (!this.ready('reboot', 0.5)) return;
+    this.tone({ type: 'sine', from: 40, to: 700, dur: 0.6, gain: 0.3, attack: 0.1 });
+    [69, 76, 81, 88].forEach((n, i) => this.tone({ type: 'triangle', from: midi(n), dur: 0.7, gain: 0.14, delay: 0.35 + i * 0.07 }));
+  }
+
+  /** 結果画面のランク押印 */
+  stamp(): void {
+    if (!this.ready('stamp', 0.3, true)) return;
+    this.tone({ type: 'sine', from: 180, to: 38, dur: 0.4, gain: 0.5 });
+    this.burst({ dur: 0.18, gain: 0.25, freq: 1800, type: 'lowpass', q: 0.6 });
+  }
+
+  buy(): void {
+    if (!this.ready('buy', 0.05, true)) return;
+    [76, 83, 88].forEach((n, i) => this.tone({ type: 'triangle', from: midi(n), dur: 0.2, gain: 0.13, delay: i * 0.05 }));
+  }
+
   ui(accept = false): void {
     if (!this.ready('ui', 0.03, true)) return;
     if (accept) {
@@ -368,6 +476,14 @@ export class AudioEngine {
     }
   }
 
+  /** 8 小節で一巡する主旋律。[16 分音符の位置, 半音] */
+  private static readonly LEAD: readonly (readonly (readonly [number, number])[])[] = [
+    [[0, 76], [6, 79], [10, 81]],
+    [[0, 84], [6, 81], [12, 79]],
+    [[0, 76], [4, 74], [8, 72], [14, 74]],
+    [[0, 79], [8, 74], [12, 71]],
+  ];
+
   private playStep(step: number, t: number, len: number): void {
     const boss = this.mode === 'boss';
     const playing = boss || this.mode === 'play';
@@ -397,12 +513,31 @@ export class AudioEngine {
     }
     if (s === 0) {
       for (const n of chord.slice(1)) {
-        this.tone({ type: 'triangle', from: midi(n), dur: len * 15, gain: 0.045, attack: 0.15 }, this.music, t);
+        this.tone({ type: 'triangle', from: midi(n), dur: len * 15, gain: 0.045, attack: 0.15 }, this.pump, t);
+        if (power > 0.45) {
+          this.tone({ type: 'sawtooth', from: midi(n) * 1.004, dur: len * 15, gain: 0.022, attack: 0.3, lowpass: 900 + power * 900 }, this.pump, t);
+        }
+      }
+    }
+    // 中盤からリードが加わる。オーバードライブ中は 1 オクターブ上を重ねる
+    if (!boss && (power > 0.4 || this.mode === 'result')) {
+      for (const [at, n] of AudioEngine.LEAD[(step >> 4) & 3]!) {
+        if (at !== s) continue;
+        this.tone({ type: 'square', from: midi(n), dur: len * 4, gain: 0.034, lowpass: 2600, attack: 0.01 }, this.pump, t);
+        this.tone({ type: 'triangle', from: midi(n), dur: len * 3, gain: 0.05 }, this.echo, t);
+        if (this.drive) this.tone({ type: 'square', from: midi(n + 12), dur: len * 3, gain: 0.03, lowpass: 5000 }, this.pump, t);
       }
     }
 
     if (!playing) return;
-    if (s % 4 === 0) this.tone({ type: 'sine', from: 150, to: 42, dur: 0.17, gain: 0.55 }, this.music, t);
+    if (s % 4 === 0) {
+      this.tone({ type: 'sine', from: 150, to: 42, dur: 0.17, gain: 0.55 }, this.music, t);
+      this.pump.gain.setValueAtTime(0.45, t);
+      this.pump.gain.linearRampToValueAtTime(1, t + len * 3);
+    }
+    // 4 小節の終わりにスネアのフィルを入れて展開を感じさせる
+    if (power > 0.3 && step >= 60) this.burst({ dur: 0.08, gain: 0.1 + (step - 60) * 0.04, freq: 1700 + (step - 60) * 300, type: 'bandpass', q: 0.7 }, this.music, t);
+    if (this.drive && s % 2 === 0) this.burst({ dur: 0.03, gain: 0.09, freq: 7000, type: 'highpass', q: 0.7 }, this.music, t);
     if (power > 0.15 && s % 4 === 2) this.burst({ dur: 0.04, gain: 0.11, freq: 8200, type: 'highpass', q: 0.7 }, this.music, t);
     if (power > 0.55 && s % 2 === 1) this.burst({ dur: 0.02, gain: 0.05, freq: 9500, type: 'highpass', q: 0.7 }, this.music, t);
     if (power > 0.35 && (s === 4 || s === 12)) {

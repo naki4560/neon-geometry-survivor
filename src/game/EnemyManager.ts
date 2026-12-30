@@ -1,10 +1,11 @@
 import * as THREE from 'three';
-import { hex, NeonBatch, neonMaterial, type QuadBatch, type RGB } from '../core/neon';
+import { hex, NeonBatch, neonMaterial, QuadMode, type QuadBatch, type RGB } from '../core/neon';
 import { SpatialHash } from '../core/SpatialHash';
 import {
   BOSSES, damageScale, ENEMIES, EVENTS, hpScale, RUN_LENGTH, segmentAt,
   type BossRank, type EnemyType, type MobType, type WaveEvent,
 } from '../data/waves';
+import { hazardMods, type HazardMods } from '../data/meta';
 import type { DamageSource } from '../data/weapons';
 import { Boss } from './Boss';
 import type { GameContext } from './context';
@@ -13,6 +14,10 @@ const MAX_ENEMIES = 560;
 const MAX_BULLETS = 480;
 const BULLET_COLOR: RGB = hex(0xff2038, 2.0);
 const BOSS_WARNING = 2.6;
+const LANCER_AIM = 0.75;
+const LANCER_DASH = 0.6;
+const LANCER_SPEED = 19;
+const STAR_COLOR: RGB = [2.2, 1.7, 0.5];
 
 export class Enemy {
   uid = 0;
@@ -37,6 +42,10 @@ export class Enemy {
   seed = 0;
   heading = 0;
   shootCd = 0;
+  /** ランサー: 0=接近 1=照準 2=突進 */
+  mode = 0;
+  timer = 0;
+  dir = 0;
   /** 武器ごとの多段ヒット制御 */
   bladeUntil = 0;
   waveId = 0;
@@ -76,6 +85,10 @@ export class EnemyManager {
   private nextEndless = 0;
   private endlessCount = 0;
   private readonly incoming: { rank: BossRank; timer: number }[] = [];
+  /** 分裂で生まれる敵。武器の走査中に配列を変えないよう次フレームで出す */
+  private readonly births: { x: number; z: number; a: number }[] = [];
+  private hz: HazardMods = hazardMods(0);
+  private starBudget = 0;
   /** 勝利演出中は新規出現を止める */
   spawning = true;
 
@@ -94,6 +107,9 @@ export class EnemyManager {
       swarm: new NeonBatch(new THREE.OctahedronGeometry(1.2, 0), mat, MAX_ENEMIES),
       tank: new NeonBatch(new THREE.DodecahedronGeometry(1.08, 0), mat, 160),
       shooter: new NeonBatch(new THREE.TorusGeometry(0.85, 0.34, 4, 8), mat, 160),
+      lancer: new NeonBatch(new THREE.OctahedronGeometry(1, 0).scale(1.75, 0.6, 0.6), mat, 160),
+      splitter: new NeonBatch(new THREE.BoxGeometry(1.35, 1.35, 1.35), mat, 260),
+      shard: new NeonBatch(new THREE.BoxGeometry(1.4, 1.4, 1.4), mat, MAX_ENEMIES),
     };
     this.bulletBatch = new NeonBatch(new THREE.IcosahedronGeometry(1, 0), neonMaterial({ fill: 2.2 }), MAX_BULLETS);
     ctx.engine.scene.add(...Object.values(this.batches), this.bulletBatch);
@@ -106,6 +122,9 @@ export class EnemyManager {
     this.bosses.length = 0;
     this.clearBullets();
     this.incoming.length = 0;
+    this.births.length = 0;
+    for (const b of this.bossVisuals) b.hide();
+    this.hz = hazardMods(this.ctx.state.hazard);
     this.hash.clear();
     this.spawnBudget = 5;
     this.eventIndex = 0;
@@ -117,6 +136,28 @@ export class EnemyManager {
   clearBullets(): void {
     this.freeBullets.push(...this.bullets);
     this.bullets.length = 0;
+  }
+
+  clearBulletsNear(x: number, z: number, radius: number): void {
+    for (let i = this.bullets.length - 1; i >= 0; i--) {
+      const b = this.bullets[i]!;
+      if ((b.x - x) ** 2 + (b.z - z) ** 2 > radius * radius) continue;
+      this.ctx.particles.flash(b.x, 0.8, b.z, 1.8, 0.2, BULLET_COLOR, 0.5);
+      this.bullets[i] = this.bullets[this.bullets.length - 1]!;
+      this.bullets.pop();
+      this.freeBullets.push(b);
+    }
+  }
+
+  /** ダメージなしで周囲の敵を弾き飛ばす */
+  repel(x: number, z: number, radius: number, power: number): void {
+    const n = this.collect(x, z, radius);
+    for (let i = 0; i < n; i++) {
+      const e = this.found[i]!;
+      const d = Math.hypot(e.x - x, e.z - z) || 1;
+      e.kx += ((e.x - x) / d) * power * (1 - e.resist);
+      e.kz += ((e.z - z) / d) * power * (1 - e.resist);
+    }
   }
 
   /** 円と重なる敵を found に集めて件数を返す。入れ子で呼ぶと found は上書きされる */
@@ -186,6 +227,10 @@ export class EnemyManager {
     e.kz += kz * k;
     weapons.record(source, dealt, e.hp <= 0);
     hud.damage(e.x, e.radius * 1.4 + 0.8, e.z, amount, crit);
+    if (crit && this.starBudget > 0) {
+      this.starBudget--;
+      this.ctx.particles.star(e.x, e.radius + 0.9, e.z, 3.4, 0.2, STAR_COLOR, 0.75);
+    }
     if (e.hp <= 0) this.kill(e, kx, kz);
     else audio.hit(crit);
   }
@@ -209,10 +254,10 @@ export class EnemyManager {
     const d = ENEMIES[type];
     const t = this.ctx.state.time;
     this.init(e, type, x, z);
-    e.hp = e.maxHp = d.hp * hpScale(t);
-    e.speed = d.speed * (0.9 + Math.random() * 0.2) * (1 + Math.min(0.3, t * 0.0006));
+    e.hp = e.maxHp = d.hp * hpScale(t) * this.hz.hp;
+    e.speed = d.speed * this.hz.speed * (0.9 + Math.random() * 0.2) * (1 + Math.min(0.3, t * 0.0006));
     e.radius = d.radius;
-    e.damage = d.damage * damageScale(t);
+    e.damage = d.damage * damageScale(t) * this.hz.damage;
     e.xp = d.xp;
     e.resist = d.resist;
     e.color = d.color;
@@ -230,13 +275,22 @@ export class EnemyManager {
   }
 
   update(dt: number): void {
+    const slow = this.ctx.drive.enemyTime;
+    this.starBudget = 5;
     this.compact();
-    this.move(dt);
+    for (const b of this.births) {
+      const e = this.spawnMob('shard', b.x + Math.cos(b.a) * 0.6, b.z + Math.sin(b.a) * 0.6);
+      if (!e) continue;
+      e.kx = Math.cos(b.a) * 13;
+      e.kz = Math.sin(b.a) * 13;
+    }
+    this.births.length = 0;
+    this.move(dt * slow);
     if (this.spawning) this.runWaves(dt);
     this.hash.clear();
     for (const e of this.active) if (e.alive && !e.boss) this.hash.insert(e.slot, e.x, e.z);
     this.contacts();
-    this.updateBullets(dt);
+    this.updateBullets(dt * slow);
   }
 
   render(dt: number, quads: QuadBatch): void {
@@ -262,18 +316,38 @@ export class EnemyManager {
         case 'tank':
           this.e.set(t * 0.5, -e.heading, t * 0.35);
           break;
+        case 'lancer':
+          this.e.set(t * (e.mode === 2 ? 22 : 2.4), -(e.mode === 0 ? e.heading : e.dir), 0);
+          break;
+        case 'splitter':
+          this.e.set(t * 0.9, t * 0.7, 0);
+          break;
+        case 'shard':
+          y += Math.abs(Math.sin(t * 6)) * 0.35;
+          this.e.set(t * 4, t * 3, 0);
+          break;
         default:
           this.e.set(Math.PI / 2 + Math.sin(t * 1.4) * 0.35, 0, t * 1.8);
           break;
       }
       this.q.setFromEuler(this.e);
       // シューターは発射直前に明るく膨らんで予告する
-      const charge = e.type === 'shooter' && e.shootCd < 0.45 ? 1 - e.shootCd / 0.45 : 0;
+      const charge = e.type === 'shooter' && e.shootCd < 0.45 ? 1 - e.shootCd / 0.45 : e.type === 'lancer' && e.mode > 0 ? 0.8 : 0;
+      if (e.type === 'lancer' && e.mode === 1) {
+        const len = LANCER_SPEED * LANCER_DASH;
+        quads.push(
+          QuadMode.Rect, e.x + Math.cos(e.dir) * len * 0.5, 0.08, e.z + Math.sin(e.dir) * len * 0.5,
+          Math.PI / 2 - e.dir, 1.1, len, e.color, 0.6, 1 - Math.max(0, e.timer) / LANCER_AIM,
+        );
+      } else if (e.type === 'lancer' && e.mode === 2) {
+        quads.push(QuadMode.Glow, e.x - Math.cos(e.dir) * 1.6, 0.7, e.z - Math.sin(e.dir) * 1.6, Math.PI / 2 - e.dir, 1.5, 6, e.color, 0.6);
+      }
       const sz = s * (1 + charge * 0.25);
       this.batches[e.type as MobType].push(e.x, y, e.z, this.q, sz, sz, sz, e.color, 1 + charge * 1.4, e.flash);
       quads.glow(e.x, 0.05, e.z, e.radius * 4 * grow, e.color, 0.09 + charge * 0.3);
     }
     for (const b of Object.values(this.batches)) b.end();
+    for (const b of this.bossVisuals) b.renderDeath(dt, quads);
 
     this.bulletBatch.begin();
     for (const b of this.bullets) {
@@ -311,6 +385,9 @@ export class EnemyManager {
     e.bladeUntil = 0;
     e.waveId = 0;
     e.zapId = 0;
+    e.mode = 0;
+    e.timer = 1 + Math.random();
+    e.dir = 0;
     e.boss = null;
     this.active.push(e);
   }
@@ -377,7 +454,32 @@ export class EnemyManager {
         vx = nx - nz * w;
         vz = nz + nx * w;
       }
-      const sp = e.speed * Math.min(1, e.age * 2.5);
+      let sp = e.speed * Math.min(1, e.age * 2.5);
+      if (e.type === 'lancer') {
+        e.timer -= dt;
+        if (e.mode === 0) {
+          if (e.timer <= 0 && d < 11) {
+            e.mode = 1;
+            e.timer = LANCER_AIM;
+          }
+        } else if (e.mode === 1) {
+          // 予告の前半だけ狙いを追い、後半は固定して避ける猶予を残す
+          if (e.timer > LANCER_AIM * 0.45) e.dir = e.heading;
+          sp = 0;
+          if (e.timer <= 0) {
+            e.mode = 2;
+            e.timer = LANCER_DASH;
+          }
+        } else {
+          vx = Math.cos(e.dir);
+          vz = Math.sin(e.dir);
+          sp = LANCER_SPEED;
+          if (e.timer <= 0) {
+            e.mode = 0;
+            e.timer = 2.4 + Math.random();
+          }
+        }
+      }
       vx *= sp;
       vz *= sp;
 
@@ -444,26 +546,28 @@ export class EnemyManager {
   }
 
   private kill(e: Enemy, kx: number, kz: number): void {
-    const { state, particles, gems, audio, player, engine } = this.ctx;
+    const { state, particles, gems, audio, player, engine, save, drive } = this.ctx;
     e.alive = false;
     state.kills++;
+    if (state.recording) {
+      save.totals.kills++;
+      save.killsBy[e.type]++;
+    }
+    drive.onKill(e.boss ? 0.3 : 0);
     if (e.boss) {
       const rank = e.boss.rank;
       state.bossKills++;
       gems.scatterXp(e.x, e.z, e.xp, rank === 'elite' ? 12 : 30);
       gems.dropItem('heal', e.x, e.z);
-      gems.vacuum();
-      const gold: RGB = hex(0xffe9a8, 2);
-      particles.burst(e.x, 2, e.z, gold, 110, 19, 0.34);
-      particles.burst(e.x, 2, e.z, hex(0xff5a30, 1.6), 50, 12, 0.26);
-      particles.ring(e.x, e.z, 1, 24, 1.1, gold, 2.4);
-      particles.ring(e.x, e.z, 1, 14, 0.8, hex(0xff4fd8, 1.6), 1.4);
-      particles.flash(e.x, 1, e.z, 24, 0.7, gold, 1);
-      engine.addShake(1);
-      engine.floorPulse(2);
-      audio.bossDown();
-      this.ctx.slowMotion(0.25, 0.7);
-      e.boss.hide();
+      gems.dropCores(e.x, e.z, rank === 'elite' ? 6 : rank === 'mid' ? 14 : 30);
+      if (state.recording) {
+        save.totals.bosses++;
+        if (rank === 'mid') state.run.midBoss = true;
+        if (rank === 'final') state.run.finalBoss = true;
+      }
+      this.bossDeath(e.x, e.z, rank, BOSSES[rank].scale);
+      e.boss.die(e.x, e.z);
+      e.boss = null;
       this.ctx.onBossDown(rank);
       return;
     }
@@ -475,8 +579,59 @@ export class EnemyManager {
     else if (Math.random() < 0.0014 * luck) gems.dropItem('magnet', e.x, e.z);
     particles.burst(e.x, e.radius + 0.3, e.z, e.color, big ? 22 : 7, big ? 11 : 8, big ? 0.28 : 0.17, kx * 0.35, kz * 0.35);
     particles.ring(e.x, e.z, e.radius * 0.6, e.radius * 2.6, 0.24, e.color, 0.35, 0.7, 0.4);
-    if (big) engine.addShake(0.16);
+    particles.hexMark(e.x, e.z, e.radius * 5, big ? 0.7 : 0.42, e.color, big ? 0.7 : 0.4);
+    if (e.type === 'splitter') {
+      const o = Math.random() * 6.28;
+      for (let i = 0; i < 3; i++) this.births.push({ x: e.x, z: e.z, a: o + (i * Math.PI * 2) / 3 });
+    }
+    if (big) {
+      engine.addShake(0.16);
+      engine.ripple(e.x, e.z, 0.4, 13);
+      if (Math.random() < 0.12) gems.dropCores(e.x, e.z, 1);
+    }
     audio.kill(big);
+  }
+
+  /** 小爆発が連鎖し、最後に大きく弾けるボスの最期 */
+  private bossDeath(x: number, z: number, rank: BossRank, scale: number): void {
+    const { particles, engine, audio, gems } = this.ctx;
+    const gold: RGB = hex(0xffe9a8, 2);
+    const ember: RGB = hex(0xff5a30, 1.7);
+    const finale = rank === 'elite' ? 0.35 : 0.85;
+    const pops = rank === 'elite' ? 3 : 9;
+    this.clearBullets();
+    engine.fx.kick(0.05);
+    engine.addShake(0.6);
+    this.ctx.slowMotion(0.3, rank === 'elite' ? 0.5 : 1.4);
+    for (let i = 0; i < pops; i++) {
+      particles.later((i / pops) * finale, () => {
+        const px = x + (Math.random() - 0.5) * 5 * scale;
+        const pz = z + (Math.random() - 0.5) * 5 * scale;
+        particles.flash(px, 2, pz, 6 * scale, 0.22, i % 2 ? ember : gold, 0.9);
+        particles.ring(px, pz, 0.3, 3.4 * scale, 0.28, ember, 0.6);
+        particles.burst(px, 2, pz, gold, 7, 11, 0.2);
+        engine.ripple(px, pz, 0.45, 14);
+        engine.addShake(0.14);
+        audio.explode(0.7);
+      });
+    }
+    particles.later(finale, () => {
+      particles.burst(x, 2, z, gold, 130, 21, 0.34);
+      particles.burst(x, 2, z, ember, 60, 13, 0.26);
+      particles.ring(x, z, 1, 26, 1.1, gold, 2.4);
+      particles.ring(x, z, 1, 15, 0.8, hex(0xff4fd8, 1.6), 1.4);
+      particles.flash(x, 1, z, 26, 0.7, gold, 1);
+      particles.star(x, 2.5, z, 46 * scale, 0.7, gold, 1);
+      engine.addShake(1);
+      engine.floorPulse(2);
+      engine.ripple(x, z, 3 * scale, 26);
+      engine.shockAt(x, z, 0.07);
+      engine.fx.flash(1, 0.85, 0.55, 0.5);
+      engine.fx.kick(0.07);
+      audio.bossDown();
+      gems.vacuum();
+      if (rank !== 'final') gems.dropItem('cache', x, z);
+    });
   }
 
   // ───────────────────────── ウェーブ進行 ─────────────────────────
@@ -486,10 +641,10 @@ export class EnemyManager {
     const t = state.time;
     const { seg, rate } = segmentAt(t);
     const endlessBoost = 1 + Math.max(0, t - RUN_LENGTH) / 240;
-    this.spawnBudget += rate * endlessBoost * dt;
+    this.spawnBudget += rate * endlessBoost * this.hz.spawn * dt;
     while (this.spawnBudget >= 1) {
       this.spawnBudget -= 1;
-      if (this.active.length >= Math.min(seg.cap * endlessBoost, MAX_ENEMIES - 70)) continue;
+      if (this.active.length >= Math.min(seg.cap * endlessBoost * this.hz.spawn, MAX_ENEMIES - 70)) continue;
       const type = pickWeighted(seg.mix);
       // 開始直後は近めに出してすぐ戦闘に入る
       this.spawnAtEdge(type, Math.random() * Math.PI * 2, t < 4 ? 13 : undefined);
@@ -529,6 +684,14 @@ export class EnemyManager {
     if (ev.kind === 'ring') {
       this.ring(ev.mob, ev.count, player.x, player.z, 15);
       engine.floorPulse(0.8);
+      // 転送ゲートが開く演出
+      const c = ENEMIES[ev.mob].color;
+      this.ctx.particles.ring(player.x, player.z, 19, 15, 0.7, c, 0.8, 0.7);
+      const gates = Math.min(20, ev.count);
+      for (let i = 0; i < gates; i++) {
+        const a = (i / gates) * Math.PI * 2;
+        this.ctx.particles.hexMark(player.x + Math.cos(a) * 15, player.z + Math.sin(a) * 15, 5, 0.6, c, 0.8);
+      }
     } else if (ev.kind === 'rush') {
       const a = Math.random() * Math.PI * 2;
       for (let i = 0; i < ev.count; i++) this.spawnAtEdge(ev.mob, a + (Math.random() - 0.5) * 0.7, undefined, Math.random() * 7);
@@ -543,7 +706,7 @@ export class EnemyManager {
 
   private spawnBoss(rank: BossRank): void {
     const { player, engine, state, particles } = this.ctx;
-    const visual = this.bossVisuals.find((b) => !b.inUse);
+    const visual = this.bossVisuals.find((b) => !b.inUse && !b.dying);
     const e = visual && this.free.pop();
     if (!visual || !e) return;
     const d = BOSSES[rank];
@@ -551,20 +714,22 @@ export class EnemyManager {
     const r = Math.min(13, engine.edgeDistance(a) * 0.8);
     this.init(e, 'boss', player.x + Math.cos(a) * r, player.z + Math.sin(a) * r);
     const late = Math.max(1, hpScale(state.time) / hpScale(270));
-    e.hp = e.maxHp = d.hp * late;
+    e.hp = e.maxHp = d.hp * late * this.hz.bossHp * this.hz.hp * (state.time < 120 ? 0.42 : 1);
     e.speed = d.speed;
     e.radius = d.radius;
-    e.damage = d.damage * damageScale(state.time);
+    e.damage = d.damage * damageScale(state.time) * this.hz.damage;
     e.xp = d.xp * late;
     e.resist = 0.97;
     e.color = hex(0xffe9a8, 1.6);
     e.boss = visual;
-    visual.show(rank, d);
+    visual.show(rank, d, this.hz.bossRate);
     this.bosses.push(e);
     particles.ring(e.x, e.z, 14, 1, 0.6, e.color, 1.6);
     particles.flash(e.x, 1, e.z, 16, 0.6, e.color, 0.9);
     engine.addShake(0.6);
     engine.floorPulse(1.6);
+    engine.ripple(e.x, e.z, 2, 20);
+    this.ctx.onBossSpawn(e, rank);
   }
 }
 

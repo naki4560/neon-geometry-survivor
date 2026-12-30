@@ -1,7 +1,7 @@
 import { hex, type RGB } from '../core/neon';
 
 export type WeaponId = 'pulse' | 'orbital' | 'lightning' | 'shockwave' | 'missile' | 'laser';
-export type EvolutionId = 'hyperstream' | 'deathcyclone' | 'novabarrage';
+export type EvolutionId = 'hyperstream' | 'deathcyclone' | 'novabarrage' | 'tempest' | 'gravity' | 'spectrum';
 export type PassiveId = 'power' | 'overclock' | 'thruster' | 'magnet' | 'armor' | 'critical';
 /** ダメージ統計のキー。進化前後は別集計にする */
 export type DamageSource = WeaponId | EvolutionId;
@@ -214,6 +214,37 @@ export const EVOLUTIONS: Record<EvolutionId, EvolutionDef> = {
     glow: hex(0xff5a30, 1.8),
     desc: '着弾時に子弾へ分裂し、連鎖爆発を起こすミサイル群',
     stats: L(56, 5, 1.2, 3.5, 5, 4, 19),
+  },
+  tempest: {
+    id: 'tempest',
+    name: 'テンペストノード',
+    base: 'lightning',
+    requires: 'critical',
+    color: '#cdb4ff',
+    glow: hex(0xb794ff, 2.0),
+    desc: '落雷地点に雷球が残り、互いを結ぶ放電網で敵を焼き続ける',
+    // duration は雷球の寿命、speed は雷球の放電ダメージ
+    stats: L(42, 3, 0.95, 6.4, 8, 2.6, 16),
+  },
+  gravity: {
+    id: 'gravity',
+    name: 'グラビティコラプス',
+    base: 'shockwave',
+    requires: 'armor',
+    color: '#ff8af0',
+    glow: hex(0xff5ce0, 1.5),
+    desc: '重力の穴へ敵を引きずり込み、限界まで圧縮して爆縮させる',
+    stats: L(150, 1, 2.8, 7.5, 0, 1.5, 24),
+  },
+  spectrum: {
+    id: 'spectrum',
+    name: 'スペクトラムノヴァ',
+    base: 'laser',
+    requires: 'magnet',
+    color: '#fff6b0',
+    glow: hex(0xfff0a0, 1.3),
+    desc: '七色に分光したビームが自機を中心に回転し、全方位を薙ぎ払う',
+    stats: L(16, 6, 1.3, 1.7, 0, 4.2, 0.85),
   },
 };
 

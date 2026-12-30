@@ -2,8 +2,8 @@ import * as THREE from 'three';
 import { NeonBatch, neonMaterial, QuadMode, type QuadBatch, type RGB } from '../core/neon';
 
 const MAX_SHARDS = 1400;
-const MAX_FX = 160;
-const MAX_LINE_SEGMENTS = 3000;
+const MAX_FX = 260;
+const MAX_LINE_SEGMENTS = 5000;
 const GRAVITY = 24;
 
 interface Fx {
@@ -48,6 +48,8 @@ export class ParticleSystem {
   private fxCount = 0;
   private readonly bolts: Bolt[] = [];
   private boltCount = 0;
+  /** 時間差で起こす演出（ボスの連鎖爆発など、発生頻度の低いものだけ） */
+  private readonly delayed: { t: number; fn: () => void }[] = [];
   private readonly linePos = new Float32Array(MAX_LINE_SEGMENTS * 6);
   private readonly lineCol = new Float32Array(MAX_LINE_SEGMENTS * 6);
   private readonly lines: THREE.LineSegments;
@@ -60,7 +62,7 @@ export class ParticleSystem {
     for (let i = 0; i < MAX_FX; i++) {
       this.fx.push({ mode: QuadMode.Glow, x: 0, y: 0, z: 0, from: 0, to: 0, width: 0, life: 0, max: 1, color: [1, 1, 1], alpha: 1 });
     }
-    for (let i = 0; i < 64; i++) {
+    for (let i = 0; i < 96; i++) {
       this.bolts.push({ points: new Float32Array(BOLT_POINTS * 3), count: 0, life: 0, max: 1, color: [1, 1, 1] });
     }
     const geo = new THREE.BufferGeometry();
@@ -83,6 +85,11 @@ export class ParticleSystem {
     this.n = 0;
     this.fxCount = 0;
     this.boltCount = 0;
+    this.delayed.length = 0;
+  }
+
+  later(seconds: number, fn: () => void): void {
+    this.delayed.push({ t: seconds, fn });
   }
 
   burst(x: number, y: number, z: number, color: RGB, count: number, speed: number, size: number, dirX = 0, dirZ = 0): void {
@@ -115,6 +122,16 @@ export class ParticleSystem {
     this.add(QuadMode.Glow, x, y, z, size, size * 1.35, seconds, color, 0, alpha);
   }
 
+  /** クリティカルや取得時の四芒星フレア */
+  star(x: number, y: number, z: number, size: number, seconds: number, color: RGB, alpha = 1): void {
+    this.add(QuadMode.Star, x, y, z, size, size * 0.4, seconds, color, 0, alpha);
+  }
+
+  /** 撃破地点の床に一瞬残る六角形 */
+  hexMark(x: number, z: number, size: number, seconds: number, color: RGB, alpha = 1): void {
+    this.add(QuadMode.Hex, x, 0.07, z, size * 0.5, size, seconds, color, 0, alpha);
+  }
+
   /** 2 点間を中点変位で折れ曲がらせた稲妻 */
   bolt(x0: number, y0: number, z0: number, x1: number, y1: number, z1: number, color: RGB, seconds = 0.2): void {
     const b = this.boltCount < this.bolts.length ? this.bolts[this.boltCount++]! : this.bolts[(Math.random() * this.bolts.length) | 0]!;
@@ -143,6 +160,13 @@ export class ParticleSystem {
   }
 
   update(dt: number): void {
+    for (let i = this.delayed.length - 1; i >= 0; i--) {
+      const d = this.delayed[i]!;
+      d.t -= dt;
+      if (d.t > 0) continue;
+      this.delayed.splice(i, 1);
+      d.fn();
+    }
     for (let i = 0; i < this.n; ) {
       this.life[i]! -= dt;
       if (this.life[i]! <= 0) {

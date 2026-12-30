@@ -1,9 +1,10 @@
 import type { AudioEngine } from '../core/AudioEngine';
 import type { Engine } from '../core/Engine';
-import { BOSSES, type BossRank } from '../data/waves';
+import { HAZARDS } from '../data/meta';
+import { BOSSES, EVENTS, RUN_LENGTH, type BossRank } from '../data/waves';
 import { MAX_LEVEL, PASSIVES, PASSIVE_IDS, WEAPONS } from '../data/weapons';
 import type { GameContext } from '../game/context';
-import { icon, PAUSE_ICON, SOUND_OFF, SOUND_ON } from './icons';
+import { CORE_ICON, icon, PAUSE_ICON, SOUND_OFF, SOUND_ON } from './icons';
 
 interface FloatText {
   x: number;
@@ -13,6 +14,8 @@ interface FloatText {
   text: string;
   color: string;
   crit: boolean;
+  /** 大ダメージほど大きく見せる */
+  scale: number;
   age: number;
   life: number;
 }
@@ -37,6 +40,9 @@ export class HUD {
   readonly root = el('div', 'hud');
   readonly pauseButton = el('button', 'icon-btn', PAUSE_ICON);
   readonly muteButton = el('button', 'icon-btn');
+  /** オーバードライブの発動ボタン兼ゲージ */
+  readonly driveButton = el('button', 'drive', `<span class="drive-ico">${icon('drive')}</span><kbd>E</kbd>`);
+  showNumbers = true;
   /** デモ中はダメージ数値も出さない */
   quiet = true;
 
@@ -57,6 +63,14 @@ export class HUD {
   private readonly bossName = el('span');
   private readonly bossFill = el('i');
   private readonly bannerBox = el('div', 'banner');
+  private readonly comboBox = el('div', 'combo');
+  private readonly comboNum = el('b');
+  private readonly comboBar = el('i');
+  private readonly coreText = el('b');
+  private readonly hazardTag = el('div', 'hazard-tag');
+  private readonly track = el('div', 'track');
+  private readonly trackFill = el('i');
+  private driveState = '';
   private readonly vignette = el('div', 'vignette');
   private bannerTimer = 0;
   private loadoutKey = '';
@@ -69,7 +83,7 @@ export class HUD {
     if (!ctx2d) throw new Error('Canvas 2D is not available');
     this.g = ctx2d;
     for (let i = 0; i < MAX_TEXTS; i++) {
-      this.freeTexts.push({ x: 0, y: 0, z: 0, vx: 0, text: '', color: '', crit: false, age: 0, life: 1 });
+      this.freeTexts.push({ x: 0, y: 0, z: 0, vx: 0, text: '', color: '', crit: false, scale: 1, age: 0, life: 1 });
     }
 
     const xp = el('div', 'xp');
@@ -87,15 +101,31 @@ export class HUD {
     const bossBar = el('div', 'boss-bar');
     bossBar.append(this.bossFill);
     this.bossBox.append(this.bossName, bossBar);
-    mid.append(this.timer, this.bossBox);
+    this.track.append(this.trackFill);
+    for (const ev of EVENTS) {
+      if (ev.kind !== 'boss') continue;
+      const m = el('u', ev.rank);
+      m.style.left = `${(ev.at / RUN_LENGTH) * 100}%`;
+      this.track.append(m);
+    }
+    mid.append(this.timer, this.track, this.bossBox);
+
+    const cores = el('div', 'cores', CORE_ICON);
+    cores.append(this.coreText);
+    const comboTrack = el('span', 'combo-bar');
+    comboTrack.append(this.comboBar);
+    this.comboBox.append(this.comboNum, el('small', '', 'COMBO'), comboTrack);
+    this.driveButton.setAttribute('aria-label', 'オーバードライブ');
 
     const right = el('div', 'hud-right');
     this.pauseButton.setAttribute('aria-label', 'ポーズ');
     const buttons = el('div', 'hud-buttons');
     buttons.append(this.pauseButton);
-    right.append(this.kills, buttons);
+    const tally = el('div', 'tally');
+    tally.append(this.kills, cores, this.hazardTag);
+    right.append(tally, buttons);
 
-    this.root.append(xp, left, mid, right);
+    this.root.append(xp, left, mid, right, this.comboBox, this.driveButton);
     overlay.append(this.canvas, this.vignette, this.root, this.bannerBox, this.muteButton);
     this.muteButton.classList.add('mute');
     this.syncMute(audio.muted);
@@ -121,12 +151,20 @@ export class HUD {
     this.bannerTimer = 0;
     this.bannerBox.classList.remove('on');
     this.vignette.classList.remove('hit', 'low');
+    this.driveState = '';
+  }
+
+  driveFlash(): void {
+    this.driveButton.classList.remove('fire');
+    void this.driveButton.offsetWidth;
+    this.driveButton.classList.add('fire');
   }
 
   damage(x: number, y: number, z: number, amount: number, crit: boolean): void {
+    if (!this.showNumbers) return;
     // 大群戦では通常ヒットを間引き、読める量に抑える（クリティカルは必ず出す）
     if (!crit && this.texts.length > 55 && Math.random() < 0.6) return;
-    this.push(x, y, z, String(Math.max(1, Math.round(amount))), crit ? '#ffe14d' : '#eafcff', crit);
+    this.push(x, y, z, String(Math.max(1, Math.round(amount))), crit ? (amount >= 150 ? '#ffae3d' : '#ffe14d') : '#eafcff', crit, Math.min(1.4, 0.9 + Math.log10(Math.max(1, amount)) * 0.13));
   }
 
   popup(x: number, y: number, z: number, text: string, color: string): void {
@@ -151,7 +189,7 @@ export class HUD {
 
   update(dt: number, ctx: GameContext): void {
     if (this.bannerTimer > 0 && (this.bannerTimer -= dt) <= 0) this.bannerBox.classList.remove('on');
-    const { player, state, enemies } = ctx;
+    const { player, state, enemies, drive } = ctx;
     if (!this.quiet) {
       this.style(this.xpFill, `scaleX(${(player.xp / player.xpNext).toFixed(3)})`);
       this.text(this.levelText, String(player.level));
@@ -168,12 +206,30 @@ export class HUD {
         this.text(this.bossName, bossLabel(boss.boss.rank));
         this.style(this.bossFill, `scaleX(${Math.max(0, boss.hp / boss.maxHp).toFixed(3)})`);
       }
+      this.style(this.trackFill, `scaleX(${Math.min(1, state.time / RUN_LENGTH).toFixed(3)})`);
+      this.text(this.coreText, String(state.run.cores));
+      this.text(this.hazardTag, state.hazard > 0 ? `HAZARD ${state.hazard}  ${HAZARDS[state.hazard]!.name}` : '');
+      this.comboBox.classList.toggle('on', drive.combo >= 10);
+      if (drive.combo >= 10) {
+        this.text(this.comboNum, drive.combo.toLocaleString());
+        this.style(this.comboBar, `scaleX(${Math.max(0, drive.comboLeft).toFixed(2)})`);
+      }
+      this.updateDrive(drive.active ? 'active' : drive.ready ? 'ready' : 'idle', drive.active ? drive.remaining : drive.gauge);
       this.updateSlots(ctx);
     }
     this.draw(dt, ctx);
   }
 
   // ───────────────────────── 内部処理 ─────────────────────────
+
+  private updateDrive(state: string, value: number): void {
+    const key = `${state}${Math.round(value * 100)}`;
+    if (key === this.driveState) return;
+    this.driveState = key;
+    this.driveButton.classList.toggle('ready', state === 'ready');
+    this.driveButton.classList.toggle('active', state === 'active');
+    this.driveButton.style.setProperty('--v', `${Math.round(value * 100)}%`);
+  }
 
   private updateSlots({ weapons, player }: GameContext): void {
     const key =
@@ -206,7 +262,10 @@ export class HUD {
     g.clearRect(0, 0, this.engine.width, this.engine.height);
     if (this.quiet) return;
     this.drawPlayerBar(ctx);
-    this.drawBossPointer(ctx);
+    const boss = ctx.enemies.leadBoss();
+    if (boss) this.drawPointer(boss.x, boss.z, '#ff5a6e');
+    const cache = ctx.gems.cache();
+    if (cache) this.drawPointer(cache.x, cache.z, '#ffd76a');
     g.textAlign = 'center';
     g.textBaseline = 'middle';
     g.lineJoin = 'round';
@@ -224,7 +283,7 @@ export class HUD {
       const k = t.age / t.life;
       if (!this.engine.project(t.x + t.vx * k, t.y + 1.5 * (1 - (1 - k) * (1 - k)), t.z, this.pt)) continue;
       const pop = t.crit ? 1 + Math.max(0, 1 - t.age * 7) * 0.9 : 1 + Math.max(0, 1 - t.age * 10) * 0.35;
-      const size = Math.round((t.crit ? 25 : 15) * pop);
+      const size = Math.round((t.crit ? 21 : 15) * pop * t.scale);
       const f = `${t.crit ? 800 : 700} ${size}px ${NUMBER_FONT}`;
       if (f !== font) g.font = font = f;
       g.globalAlpha = k > 0.6 ? (1 - k) / 0.4 : 1;
@@ -251,12 +310,10 @@ export class HUD {
     g.fillRect(x, this.pt.y, w * k, 4);
   }
 
-  /** 画面外のボスの方向を画面端の矢印で示す */
-  private drawBossPointer({ enemies }: GameContext): void {
-    const b = enemies.leadBoss();
-    if (!b) return;
+  /** 画面外のボスや宝箱の方向を画面端の矢印で示す */
+  private drawPointer(x: number, z: number, color: string): void {
     const { width: W, height: H } = this.engine;
-    this.engine.project(b.x, 1, b.z, this.pt);
+    this.engine.project(x, 1, z, this.pt);
     const m = 34;
     if (this.pt.x > m && this.pt.x < W - m && this.pt.y > m && this.pt.y < H - m) return;
     const a = Math.atan2(this.pt.y - H / 2, this.pt.x - W / 2);
@@ -265,7 +322,7 @@ export class HUD {
     g.save();
     g.translate(W / 2 + Math.cos(a) * r, H / 2 + Math.sin(a) * r);
     g.rotate(a);
-    g.fillStyle = '#ffd76a';
+    g.fillStyle = color;
     g.beginPath();
     g.moveTo(16, 0);
     g.lineTo(-9, -12);
@@ -275,7 +332,7 @@ export class HUD {
     g.restore();
   }
 
-  private push(x: number, y: number, z: number, text: string, color: string, crit: boolean): void {
+  private push(x: number, y: number, z: number, text: string, color: string, crit: boolean, scale = 1): void {
     if (this.quiet) return;
     const t = this.freeTexts.pop();
     if (!t) return;
@@ -286,6 +343,7 @@ export class HUD {
     t.text = text;
     t.color = color;
     t.crit = crit;
+    t.scale = scale;
     t.age = 0;
     t.life = crit ? 0.85 : 0.58;
     this.texts.push(t);
@@ -314,8 +372,9 @@ function bossLabel(rank: BossRank): string {
   return BOSSES[rank].name;
 }
 
-export function pips(level: number): string {
+/** prev を渡すと、今回上がる分を点滅させる */
+export function pips(level: number, prev = level, max = MAX_LEVEL): string {
   let s = '<span class="pips">';
-  for (let i = 0; i < MAX_LEVEL; i++) s += `<i${i < level ? ' class="on"' : ''}></i>`;
+  for (let i = 0; i < max; i++) s += `<i${i < level ? ` class="on${i >= prev ? ' up' : ''}"` : ''}></i>`;
   return `${s}</span>`;
 }

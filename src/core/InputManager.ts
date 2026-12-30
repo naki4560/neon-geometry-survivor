@@ -31,6 +31,8 @@ export class InputManager {
 
     window.addEventListener('keydown', (e) => {
       gesture();
+      // 音量スライダー等の操作はブラウザに任せる
+      if (e.target instanceof HTMLInputElement && e.code !== 'Escape') return;
       if (e.ctrlKey || e.metaKey || e.altKey) return;
       this.keys.add(e.code);
       if (!e.repeat && this.onKey?.(e.code)) e.preventDefault();

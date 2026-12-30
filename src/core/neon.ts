@@ -205,6 +205,8 @@ export const enum QuadMode {
   Ring = 1,
   Beam = 2,
   Rect = 3,
+  Star = 4,
+  Hex = 5,
 }
 
 const QUAD_VERT = /* glsl */ `
@@ -261,6 +263,18 @@ void main() {
     float cap = smoothstep(-1.0, -0.985, vUv.y) * (1.0 - smoothstep(0.75, 1.0, vUv.y));
     i = (halo + core * 0.7) * cap;
     extra = vec3(core * 0.55 * cap);
+  } else if (vMode.x > 4.5) {
+    // 六角形の輪郭
+    vec2 q = abs(vUv);
+    float h = max(q.x * 0.866 + q.y * 0.5, q.y);
+    float px = (0.88 - h) * vSize.x * 0.5;
+    i = smoothstep(-0.06, 0.0, px) * (1.0 - smoothstep(0.03, 0.12, px)) + smoothstep(0.0, 0.1, px) * h * 0.22;
+  } else if (vMode.x > 3.5) {
+    // 四芒星フレア
+    vec2 q = abs(vUv);
+    float s = max(0.0, 1.0 - q.x) * 0.018 / (q.y + 0.018) + max(0.0, 1.0 - q.y) * 0.018 / (q.x + 0.018);
+    i = s * max(0.0, 1.0 - length(vUv));
+    extra = vec3(i * i * 0.35);
   } else {
     // 予告矩形: param = 進行度
     vec2 e = (1.0 - abs(vUv)) * vSize * 0.5;

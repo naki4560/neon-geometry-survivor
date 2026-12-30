@@ -3,7 +3,12 @@ import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
 import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
 import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
 import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
+import { Backdrop } from './Backdrop';
 import { FOG_DENSITY, QuadBatch } from './neon';
+import { PostFX } from './PostFX';
+
+const MAX_RIPPLES = 8;
+const MAX_WELLS = 4;
 
 const FLOOR_VERT = /* glsl */ `
 varying vec3 vWorld;
@@ -21,6 +26,10 @@ uniform vec3 uTheme;
 uniform vec3 uTheme2;
 uniform float uFog;
 uniform vec4 uPulse; // z=半径, w=強さ
+uniform vec4 uRipple[8]; // xy=中心, z=半径, w=強さ
+uniform vec4 uWell[4]; // xy=中心, z=広がり, w=強さ
+uniform int uRipples;
+uniform int uWells;
 varying vec3 vWorld;
 
 float hash(vec2 p) {
@@ -52,7 +61,29 @@ float stars(vec2 p, float density) {
   return smoothstep(0.09, 0.0, length(f - o)) * tw;
 }
 void main() {
-  vec2 p = vWorld.xz;
+  vec2 world = vWorld.xz;
+  vec2 p = world;
+  float glow = 0.0;
+  // 爆発や重力でグリッドの座標そのものをたわませる
+  for (int i = 0; i < 8; i++) {
+    if (i >= uRipples) break;
+    vec4 r = uRipple[i];
+    vec2 dv = world - r.xy;
+    float l = length(dv) + 1e-3;
+    float x = l - r.z;
+    float g = exp(-x * x * 0.28) * r.w;
+    p -= dv / l * g;
+    glow += abs(g) * 0.55;
+  }
+  for (int i = 0; i < 4; i++) {
+    if (i >= uWells) break;
+    vec4 w = uWell[i];
+    vec2 dv = world - w.xy;
+    float l = length(dv) + 1e-3;
+    float g = exp(-l / w.z) * w.w;
+    p += dv / l * g;
+    glow += g * 0.12;
+  }
   vec3 ray = normalize(vWorld - cameraPosition);
   // 床の「下」に広がる宇宙。視線を延長した交点で視差を付ける
   vec2 deep1 = p + ray.xz / -ray.y * 14.0;
@@ -66,7 +97,7 @@ void main() {
   float major = grid(p, 10.0, 1.7);
   float hue = noise(p * 0.03 + uTime * 0.03);
   vec3 line = mix(uTheme, uTheme2, smoothstep(0.35, 0.7, hue));
-  float d = length(p - uCenter);
+  float d = length(world - uCenter);
   float near = exp(-d * d * 0.006);
 
   // グリッドの主線を走るデータパルス
@@ -78,7 +109,7 @@ void main() {
   float sz = fract(p.y * 0.02 + uTime * (0.16 + 0.14 * hash(vec2(cell.x, 2.0))) + hash(vec2(cell.x, 5.0)));
   float data = onX * pow(sx, 22.0) + onZ * pow(sz, 22.0);
 
-  float ring = exp(-abs(d - uPulse.z) * 0.9) * uPulse.w;
+  float ring = exp(-abs(d - uPulse.z) * 0.9) * uPulse.w + glow;
   col += line * minor * (0.075 + near * 0.10 + ring * 0.7);
   col += line * major * (0.26 + near * 0.18 + ring * 1.4);
   col += line * data * 1.3;
@@ -95,12 +126,20 @@ export class Engine {
   readonly scene = new THREE.Scene();
   readonly camera: THREE.PerspectiveCamera;
   /** グロー・リング・ビーム等の加算クアッド共有バッチ */
-  readonly quads = new QuadBatch(3200);
+  readonly quads = new QuadBatch(3600);
+  /** 色収差・閃光などの最終段エフェクト */
+  readonly fx = new PostFX();
   width = 1;
   height = 1;
 
   private readonly composer: EffectComposer;
   private readonly bloom: UnrealBloomPass;
+  private readonly backdrop: Backdrop;
+  private readonly ripples: { x: number; z: number; r: number; w: number; speed: number }[] = [];
+  private wellCount = 0;
+  /** 演出カメラ: 注視点とその重み */
+  private readonly cine = { x: 0, z: 0, weight: 0, target: 0 };
+  private maxPixelRatio = 2;
   private readonly floor: THREE.Mesh;
   private readonly floorMat: THREE.ShaderMaterial;
   private readonly focus = new THREE.Vector3();
@@ -140,12 +179,19 @@ export class Engine {
         uTheme2: { value: new THREE.Color(0x7a3cff) },
         uFog: { value: FOG_DENSITY },
         uPulse: { value: new THREE.Vector4(0, 0, 0, 0) },
+        uRipple: { value: Array.from({ length: MAX_RIPPLES }, () => new THREE.Vector4()) },
+        uWell: { value: Array.from({ length: MAX_WELLS }, () => new THREE.Vector4()) },
+        uRipples: { value: 0 },
+        uWells: { value: 0 },
       },
+      // 床下の構造体を後から重ねるため深度は書かない
+      depthWrite: false,
     });
     this.floor = new THREE.Mesh(new THREE.PlaneGeometry(260, 260).rotateX(-Math.PI / 2), this.floorMat);
     this.floor.frustumCulled = false;
     this.floor.renderOrder = -1;
     this.scene.add(this.floor, this.quads.mesh);
+    this.backdrop = new Backdrop(this.scene);
     this.setTheme(0x12d6ff, 0x7a3cff);
 
     const coarse = matchMedia('(pointer: coarse)').matches;
@@ -158,9 +204,9 @@ export class Engine {
     this.composer.addPass(new RenderPass(this.scene, this.camera));
     this.bloom = new UnrealBloomPass(new THREE.Vector2(256, 256), 0.5, 0.5, 0.5);
     this.composer.addPass(this.bloom);
+    this.composer.addPass(this.fx.pass);
     this.composer.addPass(new OutputPass());
 
-    if (matchMedia('(prefers-reduced-motion: reduce)').matches) this.shakeScale = 0.25;
     window.addEventListener('resize', () => this.resize());
     this.resize();
   }
@@ -222,6 +268,61 @@ export class Engine {
     this.trauma = Math.min(1, this.trauma + amount);
   }
 
+  /** 設定画面の内容を反映する */
+  configure(o: { shake: boolean; calm: boolean; light: boolean }): void {
+    const reduced = matchMedia('(prefers-reduced-motion: reduce)').matches;
+    this.shakeScale = o.shake ? (reduced ? 0.25 : 1) : 0;
+    this.fx.scale = o.calm || reduced ? 0.25 : 1;
+    const coarse = matchMedia('(pointer: coarse)').matches;
+    this.maxPixelRatio = o.light ? 1 : coarse ? 1.5 : 2;
+    const next = Math.min(window.devicePixelRatio || 1, this.maxPixelRatio);
+    if (next !== this.pixelRatio) {
+      this.pixelRatio = next;
+      this.slowFrames = 0;
+      this.resize();
+    }
+  }
+
+  /** 床を伝わる歪みの波。strength はグリッドのずれ幅（ワールド単位） */
+  ripple(x: number, z: number, strength: number, speed = 18): void {
+    if (this.ripples.length >= MAX_RIPPLES) {
+      // 一番弱い波を差し替える
+      let weakest = 0;
+      this.ripples.forEach((r, i) => {
+        if (r.w < this.ripples[weakest]!.w) weakest = i;
+      });
+      if (this.ripples[weakest]!.w > strength) return;
+      this.ripples.splice(weakest, 1);
+    }
+    this.ripples.push({ x, z, r: 0.5, w: strength, speed });
+  }
+
+  beginWells(): void {
+    this.wellCount = 0;
+  }
+
+  /** このフレームだけ有効な重力のくぼみ */
+  well(x: number, z: number, radius: number, strength: number): void {
+    if (this.wellCount >= MAX_WELLS) return;
+    (this.floorMat.uniforms['uWell']!.value as THREE.Vector4[])[this.wellCount++]!.set(x, z, radius, strength);
+  }
+
+  /** カメラを一時的に別の地点へ寄せる。null で自機へ戻る */
+  focusOn(point: { x: number; z: number } | null): void {
+    this.cine.target = point ? 0.72 : 0;
+    if (point) {
+      this.cine.x = point.x;
+      this.cine.z = point.z;
+    }
+  }
+
+  /** ワールド座標を中心に画面全体を歪ませる */
+  shockAt(x: number, z: number, strength: number): void {
+    const p = { x: 0, y: 0 };
+    this.project(x, 1, z, p);
+    this.fx.shock(p.x / this.width, 1 - p.y / this.height, strength);
+  }
+
   setZoom(z: number): void {
     this.zoomTarget = z;
   }
@@ -229,13 +330,18 @@ export class Engine {
   snapTo(x: number, z: number): void {
     this.focus.set(x, 0, z);
     this.trauma = 0;
+    this.cine.weight = this.cine.target = 0;
+    this.ripples.length = 0;
+    this.fx.reset();
   }
 
   update(dt: number, tx: number, tz: number, vx: number, vz: number, attract: boolean): void {
     this.time += dt;
     const k = 1 - Math.exp(-7 * dt);
-    this.focus.x += (tx + vx * 0.16 - this.focus.x) * k;
-    this.focus.z += (tz + vz * 0.16 - this.focus.z) * k;
+    this.cine.weight += (this.cine.target - this.cine.weight) * (1 - Math.exp(-5 * dt));
+    const w = this.cine.weight;
+    this.focus.x += (tx + vx * 0.16 + (this.cine.x - tx) * w - this.focus.x) * k;
+    this.focus.z += (tz + vz * 0.16 + (this.cine.z - tz) * w - this.focus.z) * k;
     this.zoom += (this.zoomTarget - this.zoom) * (1 - Math.exp(-3 * dt));
     this.orbit += ((attract ? Math.sin(this.time * 0.12) * 0.7 : 0) - this.orbit) * (1 - Math.exp(-2.5 * dt));
 
@@ -266,6 +372,23 @@ export class Engine {
     const pulse = u['uPulse']!.value as THREE.Vector4;
     pulse.z += dt * 34;
     pulse.w *= Math.exp(-2.4 * dt);
+
+    const ru = u['uRipple']!.value as THREE.Vector4[];
+    for (let i = this.ripples.length - 1; i >= 0; i--) {
+      const r = this.ripples[i]!;
+      r.r += r.speed * dt;
+      r.w *= Math.exp(-2.6 * dt);
+      if (r.w < 0.02) this.ripples.splice(i, 1);
+    }
+    this.ripples.forEach((r, i) => ru[i]!.set(r.x, r.z, r.r, r.w));
+    u['uRipples']!.value = this.ripples.length;
+    u['uWells']!.value = this.wellCount;
+
+    this.fx.update(dt, this.camera.aspect);
+    this.backdrop.update(
+      this.time, this.focus.x, this.focus.z,
+      u['uTheme']!.value as THREE.Color, u['uTheme2']!.value as THREE.Color, this.pixelRatio,
+    );
   }
 
   /** 実測フレーム時間が続けて悪いときだけ内部解像度を段階的に落とす */

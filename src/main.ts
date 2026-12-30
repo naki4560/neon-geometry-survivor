@@ -2,17 +2,23 @@ import './style.css';
 import { AudioEngine } from './core/AudioEngine';
 import { Engine } from './core/Engine';
 import { InputManager } from './core/InputManager';
-import { RUN_LENGTH, type BossRank } from './data/waves';
+import { BOSSES, RUN_LENGTH, type BossRank } from './data/waves';
+import { WEAPON_IDS } from './data/weapons';
 import { Autopilot } from './game/Autopilot';
+import { hazardCores, HAZARDS, type AchievementId } from './data/meta';
 import type { GameContext } from './game/context';
-import { EnemyManager } from './game/EnemyManager';
+import { EnemyManager, type Enemy } from './game/EnemyManager';
 import { GameState, type Phase } from './game/GameState';
 import { GemManager } from './game/GemManager';
-import { rollChoices, type Choice } from './game/LevelUp';
+import { openCache, rollChoices, type Choice, type UpgradeId } from './game/LevelUp';
+import { Overdrive } from './game/Overdrive';
 import { ParticleSystem } from './game/ParticleSystem';
 import { Player } from './game/Player';
+import { SaveData } from './game/SaveData';
 import { WeaponSystem } from './game/WeaponSystem';
+import { Cinematics } from './ui/Cinematics';
 import { HUD } from './ui/HUD';
+import { Menu } from './ui/Menu';
 import { Modals } from './ui/Modals';
 
 /** 1 フレームで進める最大時間。タブ復帰時の物理破綻を防ぐ */
@@ -25,6 +31,10 @@ class Game implements GameContext {
   readonly input: InputManager;
   readonly hud: HUD;
   readonly modals: Modals;
+  readonly menu: Menu;
+  readonly cine: Cinematics;
+  readonly save = new SaveData();
+  readonly drive: Overdrive;
   readonly particles: ParticleSystem;
   readonly player: Player;
   readonly gems: GemManager;
@@ -35,13 +45,31 @@ class Game implements GameContext {
   private clock = 0;
   private slowScale = 1;
   private slowTimer = 0;
+  /** 演出中はレベルアップ等の割り込みを待たせる（実時間） */
+  private hold = 0;
+  private caches = 0;
+  private rerolls = 0;
+  private banishes = 0;
+  private readonly banned = new Set<UpgradeId>();
+  /** このプレイで支払い済みのコア（エンドレス続行時の二重払い防止） */
+  private banked = 0;
+  private freshAchievements: AchievementId[] = [];
+  private checkTimer = 0;
   /** 死亡・勝利から結果画面までの余韻 */
   private outro: { phase: 'GAME_OVER' | 'VICTORY'; timer: number } | null = null;
 
   constructor(stage: HTMLElement, overlay: HTMLElement) {
     this.engine = new Engine(stage);
     this.hud = new HUD(overlay, this.engine, this.audio);
+    this.cine = new Cinematics(overlay, this.audio);
     this.modals = new Modals(overlay, this.audio);
+    this.drive = new Overdrive(this);
+    this.menu = new Menu(this.modals, this.audio, this.save, this.state, {
+      onStart: () => this.state.go('PLAYING'),
+      onFrame: (id) => this.player.setFrame(id),
+      onHazard: () => this.applyTheme(1),
+      onSettings: () => this.applySettings(),
+    });
     this.input = new InputManager(stage, overlay);
     this.particles = new ParticleSystem(this.engine.scene);
     this.player = new Player(this);
@@ -61,9 +89,16 @@ class Game implements GameContext {
       this.hud.pauseButton.blur();
       this.state.go('PAUSED');
     });
-    document.addEventListener('visibilitychange', () => {
-      if (document.hidden && !this.outro) this.state.go('PAUSED');
+    this.hud.driveButton.addEventListener('pointerdown', (e) => {
+      e.preventDefault();
+      this.fireDrive();
     });
+    document.addEventListener('visibilitychange', () => {
+      if (!document.hidden) return;
+      this.save.store();
+      if (!this.outro) this.state.go('PAUSED');
+    });
+    this.applySettings();
     this.enterTitle();
   }
 
@@ -77,9 +112,25 @@ class Game implements GameContext {
     this.slowTimer = seconds;
   }
 
+  openCache(): void {
+    this.caches++;
+  }
+
+  onBossSpawn(e: Enemy, rank: BossRank): void {
+    if (rank === 'elite' || !this.state.recording) return;
+    // カメラがボスへ寄り、時間がほぼ止まった中で名前を見せる
+    this.engine.focusOn(e);
+    this.engine.setZoom(0.74);
+    this.slowMotion(0.1, 1.7);
+    this.hold = 1.7;
+    this.player.invuln = Math.max(this.player.invuln, 0.9);
+    this.engine.fx.kick(0.04);
+    this.cine.bossIntro(rank === 'final' ? 'FINAL BOSS' : 'BOSS', BOSSES[rank].name, 1.9);
+  }
+
   onBossDown(rank: BossRank): void {
     if (rank !== 'final' || this.state.phase !== 'PLAYING' || this.state.endless) return;
-    this.beginOutro('VICTORY', 2.4);
+    this.beginOutro('VICTORY', 3.6);
   }
 
   // ───────────────────────── 状態遷移 ─────────────────────────
@@ -88,9 +139,14 @@ class Game implements GameContext {
     const playing = next === 'PLAYING';
     this.input.enabled = playing;
     this.input.reset();
-    this.audio.setMuffled(next === 'PAUSED' || next === 'LEVEL_UP');
+    this.audio.setMuffled(next === 'PAUSED' || next === 'LEVEL_UP' || next === 'CACHE');
     switch (next) {
       case 'TITLE':
+        // 途中でやめても、そこまでのコアは受け取れる
+        if (prev === 'PAUSED') {
+          const earned = this.settle();
+          if (earned > 0) this.cine.toast(`<span><small>プレイ終了</small><b>コア +${earned}</b></span>`, '#ffd76a');
+        }
         this.enterTitle();
         break;
       case 'PLAYING':
@@ -105,7 +161,10 @@ class Game implements GameContext {
         this.openLevelUp();
         break;
       case 'PAUSED':
-        this.modals.pause(this, () => this.state.go('PLAYING'), () => this.state.go('TITLE'));
+        this.openPause();
+        break;
+      case 'CACHE':
+        this.showCache();
         break;
       case 'GAME_OVER':
       case 'VICTORY':
@@ -115,7 +174,9 @@ class Game implements GameContext {
   }
 
   private enterTitle(): void {
-    this.resetWorld();
+    this.state.recording = false;
+    this.cine.quiet = true;
+    this.resetWorld(true);
     this.hud.quiet = true;
     this.hud.show(false);
     this.audio.sfxEnabled = false;
@@ -123,16 +184,19 @@ class Game implements GameContext {
     this.audio.setMuffled(false);
     this.player.immortal = true;
     this.engine.setZoom(1.06);
-    this.engine.setTheme(0x12d6ff, 0x7a3cff);
+    this.applyTheme(1);
     // デモは見栄えのする中盤の状態から始める
     this.state.time = 75;
-    for (const id of ['orbital', 'lightning', 'missile', 'shockwave'] as const) this.weapons.upgrade(id);
+    for (const id of WEAPON_IDS) if (!this.weapons.get(id)) this.weapons.upgrade(id);
     for (let i = 0; i < 2; i++) this.weapons.slots.forEach((s) => this.weapons.upgrade(s.id));
-    this.modals.title(this.state.best, () => this.state.go('PLAYING'));
+    this.menu.title();
   }
 
   private beginRun(): void {
-    this.resetWorld();
+    this.state.recording = true;
+    this.cine.quiet = false;
+    this.save.totals.runs++;
+    this.resetWorld(false);
     this.hud.quiet = false;
     this.audio.sfxEnabled = true;
     this.audio.setMusic('play');
@@ -142,15 +206,27 @@ class Game implements GameContext {
     this.hud.banner('SURVIVE', '5分間を生き延びろ', 'good');
   }
 
-  private resetWorld(): void {
+  private resetWorld(demo: boolean): void {
+    const { save } = this;
+    this.state.hazard = demo ? 0 : save.hazard;
     this.state.resetRun();
+    this.drive.reset();
+    this.cine.reset();
+    this.audio.resetRun();
+    this.hold = 0;
+    this.caches = 0;
+    this.banked = 0;
+    this.banned.clear();
+    this.freshAchievements = [];
+    this.rerolls = 1 + save.lab.reroll;
+    this.banishes = save.lab.banish;
     this.particles.reset();
     this.gems.reset();
     this.weapons.reset();
     this.enemies.reset();
-    this.player.reset();
+    this.player.reset(save.frame, save.mods(), demo ? 0 : save.lab.reboot);
     this.hud.reset();
-    this.weapons.upgrade('pulse');
+    this.weapons.upgrade(this.player.frame.weapon);
     this.engine.snapTo(0, 0);
     this.outro = null;
     this.slowTimer = 0;
@@ -161,18 +237,74 @@ class Game implements GameContext {
     player.pendingLevels--;
     this.audio.levelUp();
     this.particles.levelUp(player.x, player.z);
-    const level = player.level - player.pendingLevels;
-    this.modals.levelUp(level, rollChoices(player, this.weapons), (c) => this.pick(c));
+    this.engine.ripple(player.x, player.z, 0.9, 20);
+    this.showChoices(player.level - player.pendingLevels);
+  }
+
+  private showChoices(level: number): void {
+    this.modals.levelUp(level, rollChoices(this.player, this.weapons, this.banned), {
+      rerolls: this.rerolls,
+      banishes: this.banishes,
+      onPick: (c) => this.pick(c),
+      onReroll: () => {
+        this.rerolls--;
+        this.showChoices(level);
+      },
+      onBanish: (c) => {
+        if (!c.target) return;
+        this.banishes--;
+        this.banned.add(c.target);
+        this.showChoices(level);
+      },
+    });
+  }
+
+  private showCache(): void {
+    const { player, save, state } = this;
+    this.caches--;
+    const rewards = openCache(player, this.weapons);
+    if (state.recording) save.totals.caches++;
+    state.run.bestCache = Math.max(state.run.bestCache, rewards.length);
+    this.audio.magnet();
+    this.particles.levelUp(player.x, player.z);
+    this.engine.fx.flash(1, 0.85, 0.5, 0.35);
+    const evolved = rewards.find((r) => r.evolution);
+    this.modals.cache(rewards, () => {
+      player.invuln = Math.max(player.invuln, 0.8);
+      state.go('PLAYING');
+      if (evolved) this.evolutionShow(evolved.icon, evolved.name, evolved.color);
+    });
+  }
+
+  private evolutionShow(id: Choice['icon'], name: string, color: string): void {
+    const { player, engine, particles } = this;
+    this.audio.evolve();
+    this.cine.evolution(id, name, color, 1.6);
+    this.hold = 1.3;
+    this.slowMotion(0.06, 1.3);
+    player.invuln = Math.max(player.invuln, 1.2);
+    engine.addShake(0.5);
+    engine.floorPulse(1.6);
+    engine.ripple(player.x, player.z, 2.4, 22);
+    engine.fx.kick(0.05);
+    engine.fx.flash(1, 0.9, 0.7, 0.4);
+    engine.shockAt(player.x, player.z, 0.05);
+    particles.levelUp(player.x, player.z);
+    particles.star(player.x, 1.5, player.z, 26, 0.5, player.frame.core, 1);
+    this.enemies.repel(player.x, player.z, 11, 34);
+  }
+
+  private openPause(): void {
+    this.modals.pause(
+      this, () => this.state.go('PLAYING'), () => this.state.go('TITLE'),
+      () => this.menu.settings(() => this.openPause()),
+    );
   }
 
   private pick(c: Choice): void {
     c.apply();
     if (c.kind === 'evolution') {
-      this.audio.evolve();
-      this.engine.addShake(0.5);
-      this.engine.floorPulse(1.6);
-      this.hud.banner('EVOLUTION', c.name, 'good');
-      this.particles.levelUp(this.player.x, this.player.z);
+      this.evolutionShow(c.icon, c.name, c.color);
     }
     // 選択直後に囲まれて被弾する理不尽を防ぐ
     this.player.invuln = Math.max(this.player.invuln, 0.6);
@@ -194,8 +326,17 @@ class Game implements GameContext {
   }
 
   private showResult(victory: boolean): void {
-    const { state, player } = this;
-    if (victory) state.cleared = true;
+    const { state, player, save } = this;
+    if (victory && !state.cleared) {
+      state.cleared = true;
+      save.totals.clears++;
+      save.framesCleared.add(save.frame);
+      save.hazardCleared = Math.max(save.hazardCleared, state.hazard);
+    }
+    this.checkAchievements();
+    const unlocked = [...this.freshAchievements];
+    this.freshAchievements = [];
+    const earned = this.settle();
     const newRecord = state.commitBest(player.level);
     this.audio.setMusic('result');
     if (victory) this.audio.victory();
@@ -205,7 +346,10 @@ class Game implements GameContext {
       victory,
       canContinue: victory,
       newRecord,
+      earned,
+      unlocked,
       onRetry: () => {
+        // クリア直後の再挑戦では、開いたばかりのハザードを勝手に選ばない
         state.endless = false;
         state.go('PLAYING');
       },
@@ -223,10 +367,54 @@ class Game implements GameContext {
     });
   }
 
+  /** このプレイで得たコアのうち未払い分を加算し、記録を保存する */
+  private settle(): number {
+    const { state, save, player } = this;
+    if (!state.recording) return 0;
+    const base = state.time / 6 + state.kills / 25 + state.bossKills * 25 + (state.cleared ? 150 : 0) + state.run.cores;
+    const total = Math.floor(base * hazardCores(state.hazard) * (1 + save.lab.mining * 0.08));
+    const earned = Math.max(0, total - this.banked);
+    this.banked = total;
+    save.cores += earned;
+    const t = save.totals;
+    t.maxCombo = Math.max(t.maxCombo, state.run.maxCombo);
+    t.bestLevel = Math.max(t.bestLevel, player.level);
+    t.bestTime = Math.max(t.bestTime, state.time);
+    save.store();
+    return earned;
+  }
+
+  private checkAchievements(): void {
+    if (!this.state.recording) return;
+    const fresh = this.save.settle(this.save.view(this.state, this.player.level, this.weapons.slots.length));
+    this.freshAchievements.push(...fresh);
+    for (const id of fresh) this.cine.achievement(id);
+  }
+
+  private fireDrive(): void {
+    if (this.state.phase === 'PLAYING' && this.hold <= 0 && !this.outro) this.drive.activate();
+  }
+
+  private applySettings(): void {
+    const s = this.save.settings;
+    this.engine.configure(s);
+    this.audio.setVolume(s.bgm, s.sfx);
+    this.hud.showNumbers = s.numbers;
+  }
+
+  private applyTheme(stage: number): void {
+    const [a, b] = HAZARDS[this.state.phase === 'TITLE' ? this.save.hazard : this.state.hazard]!.themes[stage]!;
+    this.engine.setTheme(a, b);
+  }
+
   private onKey(code: string): boolean {
     if (this.modals.handleKey(code)) return true;
     if (code === 'KeyM') {
       this.hud.syncMute(this.audio.toggleMute());
+      return true;
+    }
+    if (code === 'KeyE' || code === 'ShiftLeft' || code === 'ShiftRight') {
+      this.fireDrive();
       return true;
     }
     if ((code === 'Escape' || code === 'Space') && !this.outro) return this.state.go('PAUSED');
@@ -254,6 +442,14 @@ class Game implements GameContext {
       this.slowTimer -= dt;
       sim *= this.slowScale;
     }
+    if (this.hold > 0) {
+      this.hold -= dt;
+      // ボス紹介が終わったらカメラを自機へ返す
+      if (this.hold <= 0) {
+        this.engine.focusOn(null);
+        this.engine.setZoom(1);
+      }
+    }
     this.simulate(sim, phase === 'TITLE');
     if (phase === 'TITLE') {
       this.runDemo();
@@ -268,13 +464,19 @@ class Game implements GameContext {
     else if (this.state.time >= RUN_LENGTH && !this.state.endless) {
       this.state.time = RUN_LENGTH;
       this.beginOutro('VICTORY', 2);
-    } else if (this.player.pendingLevels > 0) this.state.go('LEVEL_UP');
+    } else if (this.hold > 0) return;
+    else if (this.caches > 0) this.state.go('CACHE');
+    else if (this.player.pendingLevels > 0) this.state.go('LEVEL_UP');
   }
 
   private simulate(dt: number, demo: boolean): void {
     const { player, state } = this;
     this.clock += dt;
-    if (player.alive && !(this.outro?.phase === 'VICTORY')) state.time += dt;
+    if (player.alive && !(this.outro?.phase === 'VICTORY')) {
+      state.time += dt;
+      if (state.recording) this.save.totals.time += dt;
+    }
+    this.drive.update(dt);
     if (demo) this.pilot.update(dt, this);
     const m = demo ? this.pilot.move : this.input.move;
     if (player.alive) player.update(dt, m.x, m.y);
@@ -282,13 +484,20 @@ class Game implements GameContext {
     if (player.alive) this.weapons.update(dt);
     this.gems.update(dt);
     this.particles.update(dt);
-    if (!demo) this.updateMood();
+    if (demo) return;
+    this.updateMood();
+    if ((this.checkTimer -= dt) <= 0) {
+      this.checkTimer = 0.5;
+      this.checkAchievements();
+    }
   }
 
   private runDemo(): void {
     this.player.pendingLevels = 0;
-    // 時間を 75〜140 秒の範囲で回し、ボスや最終盤のネタバレを避ける
-    if (this.state.time > 140) {
+    this.caches = 0;
+    if (this.drive.ready) this.drive.activate();
+    // 時間を 75〜88 秒の範囲で回し、ボスや最終盤のネタバレを避ける
+    if (this.state.time > 88) {
       this.state.time = 75;
       this.enemies.spawning = true;
     }
@@ -302,15 +511,17 @@ class Game implements GameContext {
     audio.setMusic(big ? 'boss' : 'play');
     audio.setIntensity(Math.min(1, 0.2 + state.time / 260));
     if (big) engine.setTheme(0xff2d4e, 0xff8a1e);
-    else if (state.time < 60) engine.setTheme(0x12d6ff, 0x4a5cff);
-    else if (state.time < 150) engine.setTheme(0x3a8cff, 0x9a3cff);
-    else if (state.time < 225) engine.setTheme(0xa53cff, 0xff3ca8);
-    else engine.setTheme(0xff3ca8, 0xff5a2a);
+    else this.applyTheme(state.time < 60 ? 0 : state.time < 150 ? 1 : state.time < 225 ? 2 : 3);
+    const hp = this.player.hp / this.player.maxHp;
+    engine.fx.low = hp > 0 && hp < 0.3 ? 0.75 : 0;
+    if (hp > 0 && hp < 0.3) audio.heartbeat();
   }
 
   private draw(dt: number): void {
     const { engine, player, state } = this;
-    const frozen = state.phase === 'PAUSED' || state.phase === 'LEVEL_UP';
+    const frozen = state.phase === 'PAUSED' || state.phase === 'LEVEL_UP' || state.phase === 'CACHE';
+    engine.fx.drive = this.drive.active && state.phase === 'PLAYING' ? 1 : 0;
+    engine.beginWells();
     const vdt = frozen ? 0 : dt;
     engine.quads.begin(this.clock);
     this.enemies.render(vdt, engine.quads);
@@ -322,6 +533,7 @@ class Game implements GameContext {
     engine.update(dt, player.x, player.z, frozen ? 0 : player.vx, frozen ? 0 : player.vz, state.phase === 'TITLE');
     engine.render();
     this.hud.update(vdt, this);
+    this.cine.update(dt);
   }
 }
 
